@@ -5,8 +5,23 @@ import matplotlib.pyplot as plt
 np.set_printoptions(suppress=True)
 
 
+def fill_holes(mask):
+    """Fill holes enclosed by the mask using flood fill from edges."""
+    h, w = mask.shape
+    # Pad to ensure flood fill can reach all background
+    padded = np.zeros((h + 2, w + 2), np.uint8)
+    padded[1:-1, 1:-1] = mask
+    # Flood fill from top-left corner (background)
+    flood = padded.copy()
+    cv2.floodFill(flood, None, (0, 0), 255)
+    # Invert to get holes
+    inv_flood = cv2.bitwise_not(flood[1:-1, 1:-1])
+    # Combine original mask with filled holes
+    return mask | (inv_flood > 0).astype(np.uint8)
+
+
 def main():
-    # 1) Load image (8‑bit, 3 bands: NIR, R, G)
+    # 1) Load image (8-bit, 3 bands: NIR, R, G)
     img_bgr = cv2.imread("Sheet04/data/img_mosaic.tif", cv2.IMREAD_COLOR)
     if img_bgr is None:
         raise FileNotFoundError("Could not load image 'Sheet04/data/img_mosaic.tif'.")
@@ -14,59 +29,93 @@ def main():
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
     h, w, _ = img_rgb.shape
 
-    # Interpret bands: nir = R, red = G, green = B (false‑color)
+    # Interpret bands: nir = R, red = G, green = B (false-color)
     nir = img_rgb[:, :, 0].astype(np.float32)
     red = img_rgb[:, :, 1].astype(np.float32)
     green = img_rgb[:, :, 2].astype(np.float32)
 
-    # 2) Build simple feature vector: NDVI + brightness
+    # 2) Build feature vector: NDVI + red/green ratio
     eps = 1e-6
-    ndvi = (nir - red) / (nir + red + eps)  # vegetation high, buildings low
-    ndvi = (ndvi - ndvi.min()) / (ndvi.max() - ndvi.min() + eps)  # normalize to [0,1]
 
-    brightness = (nir + red + green) / (3.0 * 255.0)  # [0,1]
+    # NDVI: plants have high NIR, low red -> high NDVI
+    ndvi = (nir - red) / (nir + red + eps)
+    ndvi_norm = (ndvi - ndvi.min()) / (ndvi.max() - ndvi.min() + eps)  # normalize to [0,1]
 
-    feat = np.stack([ndvi, brightness], axis=-1).reshape(-1, 2).astype(np.float32)
+    # Red/Green ratio: plants absorb red, reflect green -> low ratio
+    red_green_ratio = red / (green + eps)
+    rg_norm = (red_green_ratio - red_green_ratio.min()) / (red_green_ratio.max() - red_green_ratio.min() + eps)
 
-    # 3) K-means in feature space
-    K = 3
+    feat = np.stack([ndvi_norm, rg_norm], axis=-1).reshape(-1, 2).astype(np.float32)
+
+    # 3) K-means with K=4 for finer vegetation/building/road/shadow separation
+    K = 4
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 1e-3)
     _ret, labels, centers = cv2.kmeans(
-        feat, K, None, criteria, 5, cv2.KMEANS_RANDOM_CENTERS
+        feat, K, None, criteria, 10, cv2.KMEANS_PP_CENTERS
     )
     labels = labels.reshape(h, w)
-    centers = centers.reshape(K, 2)  # [k, (ndvi, bright)]
+    centers = centers.reshape(K, 2)  # [k, (ndvi, rg_ratio)]
 
-    # 4) Choose building cluster: low NDVI, medium/high brightness
+    # 4) Choose building cluster: LOW ndvi (not vegetation), HIGH red/green (buildings)
     ndvi_c = centers[:, 0]
-    bright_c = centers[:, 1]
+    rg_c = centers[:, 1]
 
-    # Penalize high NDVI (vegetation) and very dark clusters
-    score = -ndvi_c + 0.5 * bright_c
-    building_cluster = int(np.argmax(score))
+    print(f"Cluster centers (NDVI, R/G ratio):")
+    for i in range(K):
+        print(f"  Cluster {i}: NDVI={ndvi_c[i]:.3f}, RG={rg_c[i]:.3f}")
 
+    # Among non-vegetation clusters (NDVI < 0.65), choose the one with HIGHEST red/green ratio
+    # Buildings typically have higher RG ratio than roads
+    non_veg_mask = ndvi_c < 0.65
+    if not np.any(non_veg_mask):
+        # Fallback: use lowest NDVI cluster
+        building_cluster = int(np.argmin(ndvi_c))
+    else:
+        # Set vegetation clusters' score to -inf
+        rg_scores = np.where(non_veg_mask, rg_c, -np.inf)
+        building_cluster = int(np.argmax(rg_scores))
+
+    print(f"Selected building cluster: {building_cluster}")
     mask_kmeans = (labels == building_cluster).astype(np.uint8)
 
-    # 5) Morphological cleanup
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    # Remove small dots
-    mask_clean = cv2.morphologyEx(mask_kmeans, cv2.MORPH_OPEN, kernel, iterations=1)
-    # Fill holes in buildings
-    mask_clean = cv2.morphologyEx(mask_clean, cv2.MORPH_CLOSE, kernel, iterations=2)
+    # 5) Use Canny edges to help define boundaries
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 50, 150)
 
-    # Optional: keep only largest connected components (buildings)
+    # 6) Strong morphological opening to break road connections
+    kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+    mask_opened = cv2.morphologyEx(mask_kmeans, cv2.MORPH_OPEN, kernel_open, iterations=1)
+
+    # Use edges to further separate connected regions
+    edges_dilated = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+    mask_edge_cut = mask_opened.copy()
+    mask_edge_cut[edges_dilated > 0] = 0
+
+    # 7) Recover building shapes with closing
+    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    mask_recovered = cv2.morphologyEx(mask_edge_cut, cv2.MORPH_CLOSE, kernel_close, iterations=2)
+
+    # Fill holes enclosed by the mask
+    mask_filled = fill_holes(mask_recovered)
+
+    # Dilate back to recover lost building edges
+    kernel_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    mask_dilated = cv2.dilate(mask_filled, kernel_dilate)
+
+    # Stay within original building mask
+    mask_recovered = cv2.bitwise_and(mask_dilated, mask_kmeans)
+
+    # 8) Filter connected components
     num_labels, cc_labels, stats, _ = cv2.connectedComponentsWithStats(
-        mask_clean, connectivity=8
-        )
-    # remove very small regions and filter roads by shape
-    final_mask = np.zeros_like(mask_clean)
+        mask_recovered, connectivity=8
+    )
+    final_mask = np.zeros_like(mask_recovered)
 
     for i in range(1, num_labels):
         area = stats[i, cv2.CC_STAT_AREA]
-        if area < 100:
+        if area < 200:  # Minimum building size
             continue
 
-        # Get contour for shape analysis
         component = (cc_labels == i).astype(np.uint8)
         contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
@@ -77,10 +126,8 @@ def main():
         if perimeter < 1:
             continue
 
-        # Compactness: circle=1, elongated shapes < 0.1
         compactness = 4 * np.pi * area / (perimeter ** 2)
 
-        # Aspect ratio from min area rect
         if len(cnt) >= 5:
             rect = cv2.minAreaRect(cnt)
             w_r, h_r = rect[1]
@@ -89,45 +136,48 @@ def main():
             x, y, w_b, h_b = cv2.boundingRect(cnt)
             aspect = max(w_b, h_b) / (min(w_b, h_b) + 1e-6)
 
-        # Keep buildings: compact and not too elongated
-        # Roads: very low compactness AND very high aspect ratio
-        is_building = compactness > 0.08 or (compactness > 0.04 and aspect < 8)
+        # Reject road-like shapes: elongated OR very low compactness
+        is_road = (compactness < 0.15 and aspect > 4) or aspect > 8
 
-        if is_building:
+        if not is_road:
             final_mask[cc_labels == i] = 1
 
-    # 6) Edges (for visualization only, from assignment 04)
-    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
-    edges = cv2.Canny(gray, 80, 160)
-
-    # 7) Show result
-    fig, axs = plt.subplots(2, 3, figsize=(12, 8))
+    # 9) Show result
+    fig, axs = plt.subplots(2, 4, figsize=(16, 8))
 
     axs[0, 0].imshow(img_rgb)
     axs[0, 0].set_title("Original")
     axs[0, 0].axis("off")
 
-    axs[0, 1].imshow(ndvi, cmap="viridis")
-    axs[0, 1].set_title("NDVI")
+    axs[0, 1].imshow(ndvi_norm, cmap="viridis")
+    axs[0, 1].set_title("NDVI (normalized)")
     axs[0, 1].axis("off")
 
-    axs[0, 2].imshow(labels, cmap="nipy_spectral")
-    axs[0, 2].set_title("K-means labels")
+    axs[0, 2].imshow(rg_norm, cmap="hot")
+    axs[0, 2].set_title("Red/Green ratio")
     axs[0, 2].axis("off")
+
+    axs[0, 3].imshow(labels, cmap="nipy_spectral")
+    axs[0, 3].set_title(f"K-means labels (K={K})")
+    axs[0, 3].axis("off")
 
     axs[1, 0].imshow(mask_kmeans, cmap="gray")
     axs[1, 0].set_title("Raw building cluster")
     axs[1, 0].axis("off")
 
-    axs[1, 1].imshow(final_mask, cmap="gray")
-    axs[1, 1].set_title("Cleaned building mask")
+    axs[1, 1].imshow(edges, cmap="gray")
+    axs[1, 1].set_title("Canny edges")
     axs[1, 1].axis("off")
+
+    axs[1, 2].imshow(final_mask, cmap="gray")
+    axs[1, 2].set_title("Cleaned building mask")
+    axs[1, 2].axis("off")
 
     masked = img_rgb.copy()
     masked[final_mask == 0] = 0
-    axs[1, 2].imshow(masked)
-    axs[1, 2].set_title("Initial segmentation (Fig.1a-like)")
-    axs[1, 2].axis("off")
+    axs[1, 3].imshow(masked)
+    axs[1, 3].set_title("Final segmentation")
+    axs[1, 3].axis("off")
 
     plt.tight_layout()
     plt.savefig("Sheet04/data/segmentation_result.png", dpi=150)
