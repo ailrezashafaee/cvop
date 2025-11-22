@@ -58,11 +58,43 @@ def main():
     num_labels, cc_labels, stats, _ = cv2.connectedComponentsWithStats(
         mask_clean, connectivity=8
         )
-    # remove very small regions
-    areas = stats[1:, cv2.CC_STAT_AREA]
-    min_area = 100  # you can tune this
-    keep = np.where(areas >= min_area)[0] + 1
-    final_mask = np.isin(cc_labels, keep).astype(np.uint8)
+    # remove very small regions and filter roads by shape
+    final_mask = np.zeros_like(mask_clean)
+
+    for i in range(1, num_labels):
+        area = stats[i, cv2.CC_STAT_AREA]
+        if area < 100:
+            continue
+
+        # Get contour for shape analysis
+        component = (cc_labels == i).astype(np.uint8)
+        contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            continue
+
+        cnt = contours[0]
+        perimeter = cv2.arcLength(cnt, True)
+        if perimeter < 1:
+            continue
+
+        # Compactness: circle=1, elongated shapes < 0.1
+        compactness = 4 * np.pi * area / (perimeter ** 2)
+
+        # Aspect ratio from min area rect
+        if len(cnt) >= 5:
+            rect = cv2.minAreaRect(cnt)
+            w_r, h_r = rect[1]
+            aspect = max(w_r, h_r) / (min(w_r, h_r) + 1e-6)
+        else:
+            x, y, w_b, h_b = cv2.boundingRect(cnt)
+            aspect = max(w_b, h_b) / (min(w_b, h_b) + 1e-6)
+
+        # Keep buildings: compact and not too elongated
+        # Roads: very low compactness AND very high aspect ratio
+        is_building = compactness > 0.08 or (compactness > 0.04 and aspect < 8)
+
+        if is_building:
+            final_mask[cc_labels == i] = 1
 
     # 6) Edges (for visualization only, from assignment 04)
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
@@ -98,7 +130,30 @@ def main():
     axs[1, 2].axis("off")
 
     plt.tight_layout()
+    plt.savefig("Sheet04/data/segmentation_result.png", dpi=150)
     plt.show()
+
+    # Save mask
+    cv2.imwrite("Sheet04/data/img_mosaic_initial.tif", final_mask * 255)
+    print(f"Saved mask to Sheet04/data/img_mosaic_initial.tif")
+
+    # Check metrics against ground truth
+    gt = cv2.imread("Sheet04/data/img_mosaic_label.tif", cv2.IMREAD_GRAYSCALE)
+    if gt is not None:
+        gt_bin = (gt > 0).astype(np.uint8)
+        mask_bin = final_mask
+
+        intersection = np.logical_and(mask_bin, gt_bin).sum()
+        union = np.logical_or(mask_bin, gt_bin).sum()
+        iou = intersection / union if union > 0 else 0
+
+        tp = intersection
+        fp = mask_bin.sum() - tp
+        fn = gt_bin.sum() - tp
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+        recall = tp / (tp + fn) if (tp + fn) > 0 else 0
+
+        print(f"IoU: {iou*100:.1f}%, Precision: {precision*100:.1f}%, Recall: {recall*100:.1f}%")
 
 
 if __name__ == "__main__":
