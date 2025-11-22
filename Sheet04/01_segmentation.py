@@ -82,24 +82,24 @@ def main():
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
     edges = cv2.Canny(gray, 50, 150)
 
-    # 6) Strong morphological opening to break road connections
-    kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+    # 6) Moderate morphological opening to break thin connections
+    kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     mask_opened = cv2.morphologyEx(mask_kmeans, cv2.MORPH_OPEN, kernel_open, iterations=1)
 
-    # Use edges to further separate connected regions
-    edges_dilated = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+    # Use edges to further separate connected regions (less aggressive)
+    edges_dilated = cv2.dilate(edges, np.ones((2, 2), np.uint8), iterations=1)
     mask_edge_cut = mask_opened.copy()
     mask_edge_cut[edges_dilated > 0] = 0
 
     # 7) Recover building shapes with closing
-    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
     mask_recovered = cv2.morphologyEx(mask_edge_cut, cv2.MORPH_CLOSE, kernel_close, iterations=2)
 
     # Fill holes enclosed by the mask
     mask_filled = fill_holes(mask_recovered)
 
     # Dilate back to recover lost building edges
-    kernel_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    kernel_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
     mask_dilated = cv2.dilate(mask_filled, kernel_dilate)
 
     # Stay within original building mask
